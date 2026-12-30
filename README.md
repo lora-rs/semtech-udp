@@ -1,6 +1,8 @@
-![Continuous Integration](https://github.com/helium/semtech-udp/workflows/Continuous%20Integration/badge.svg)
-
 # Semtech UDP
+
+Release 0.12.1 is maintained in the [LoRa Rust fork](https://github.com/lora-rs/semtech-udp)
+of [helium/semtech-udp](https://github.com/helium/semtech-udp). It fixes dependency
+resolution on fresh builds and handles closed server event channels during shutdown.
 
 Semtech UDP provides serialization and deserialization of packets complying 
 with the Semtech GWMP over UDP protocol.

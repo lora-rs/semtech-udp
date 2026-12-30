@@ -264,7 +264,7 @@ impl UdpRuntime {
             match udp_tx.run().await {
                 // a client event send only fails when the receiver is gone,
                 // which happens when the UdpRuntime is dropped; exit quietly
-                Ok(()) | Err(Error::ClientEventQueueClosed(_)) => (),
+                Ok(()) | Err(Error::ClientEventQueueFull(_)) => (),
                 Err(e) => panic!("UdpTx threw error: {e:?}"),
             }
         });
