@@ -4,12 +4,11 @@ use super::{
 };
 pub use crate::push_data::{RxPk, Stat};
 use std::sync::Arc;
-use std::time::SystemTime;
 use std::{collections::HashMap, net::SocketAddr, time::Duration};
 use tokio::{
     net::{ToSocketAddrs, UdpSocket},
     sync::{mpsc, oneshot},
-    time::timeout,
+    time::{timeout, Instant},
 };
 
 mod error;
@@ -62,7 +61,7 @@ pub struct ClientRx {
 struct UdpRx {
     socket_receiver: Arc<UdpSocket>,
     internal_sender: mpsc::Sender<InternalEvent>,
-    cache_check_secs: u64,
+    cache_check_interval: Duration,
 }
 
 // processes Internal Events and Transmit over UDP
@@ -79,14 +78,14 @@ struct Internal {
 #[derive(Debug, Clone)]
 struct Client {
     addr: SocketAddr,
-    last_seen: SystemTime,
+    last_seen: Instant,
 }
 
 impl Client {
     fn new(addr: SocketAddr) -> Self {
         Client {
             addr,
-            last_seen: SystemTime::now(),
+            last_seen: Instant::now(),
         }
     }
     fn addr(&self) -> &SocketAddr {
@@ -99,7 +98,7 @@ impl Client {
     }
 
     fn seen(&mut self) {
-        self.last_seen = SystemTime::now();
+        self.last_seen = Instant::now();
     }
 }
 
@@ -226,7 +225,8 @@ impl UdpRuntime {
     ///
     /// The disconnect timeout controls how long the server waits without
     /// receiving PULL_DATA from a gateway before emitting a
-    /// `ClientDisconnected` event.
+    /// `ClientDisconnected` event. The server checks once per timeout
+    /// period (at least 1 ms), so notification can lag by one period.
     pub async fn new_with_disconnect_timeout<A: ToSocketAddrs>(
         addr: A,
         disconnect_timeout: Duration,
@@ -246,15 +246,13 @@ impl UdpRuntime {
             receiver: client_tx_receiver,
         };
 
-        // Scale the cache check frequency to the disconnect timeout,
-        // checking at least once per timeout period but no less than
-        // every second.
-        let cache_check_secs = disconnect_timeout.as_secs().max(1);
+        // Keep subsecond timeouts precise and avoid a busy loop at zero.
+        let cache_check_interval = disconnect_timeout.max(Duration::from_millis(1));
 
         let udp_rx = UdpRx {
             socket_receiver,
             internal_sender: udp_tx_sender.clone(),
-            cache_check_secs,
+            cache_check_interval,
         };
 
         let udp_tx = Internal {
@@ -299,11 +297,11 @@ impl UdpRuntime {
 impl UdpRx {
     pub async fn run(self) -> Result {
         let cache_sender = self.internal_sender.clone();
-        let cache_check_secs = self.cache_check_secs;
+        let cache_check_interval = self.cache_check_interval;
         let cache_sender = tokio::spawn(async move {
             loop {
                 cache_sender.send(InternalEvent::CheckCache).await?;
-                tokio::time::sleep(Duration::from_secs(cache_check_secs)).await;
+                tokio::time::sleep(cache_check_interval).await;
             }
         });
 
@@ -402,17 +400,10 @@ impl Internal {
             if let Some(msg) = msg {
                 match msg {
                     InternalEvent::CheckCache => {
-                        let now = SystemTime::now();
+                        let now = Instant::now();
                         if let Some(disconnect_threshold) = self.disconnect_threshold {
                             for (mac, client) in self.clients.clone().into_iter() {
-                                let time_since_last_seen = now
-                                    .duration_since(client.last_seen)
-                                    .map_err(|_| Error::LastSeen {
-                                        last_seen: client.last_seen,
-                                        now,
-                                    })?;
-
-                                if time_since_last_seen > disconnect_threshold {
+                                if now.duration_since(client.last_seen) >= disconnect_threshold {
                                     // Client not connected
                                     self.client_tx_sender
                                         .send(Event::ClientDisconnected((mac, *client.addr())))
@@ -518,5 +509,56 @@ impl Internal {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn keepalive(server: &UdpRuntime) {
+        let mac = MacAddress::from([1, 2, 3, 4, 5, 6, 7, 8]);
+        let addr = "127.0.0.1:12345".parse().unwrap();
+        server
+            .tx
+            .sender
+            .send(InternalEvent::Client((mac, addr)))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn default_disconnect_threshold_is_sixty_seconds() {
+        let mut server = UdpRuntime::new("127.0.0.1:0").await.unwrap();
+        keepalive(&server).await;
+        assert!(matches!(server.recv().await, Event::NewClient(_)));
+        assert!(timeout(Duration::from_secs(59), server.recv())
+            .await
+            .is_err());
+        assert!(matches!(
+            timeout(Duration::from_secs(2), server.recv())
+                .await
+                .unwrap(),
+            Event::ClientDisconnected(_)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_refreshes_custom_timeout_and_gateway_can_rejoin() {
+        let period = Duration::from_millis(250);
+        let mut server = UdpRuntime::new_with_disconnect_timeout("127.0.0.1:0", period)
+            .await
+            .unwrap();
+        keepalive(&server).await;
+        assert!(matches!(server.recv().await, Event::NewClient(_)));
+        tokio::time::sleep(period / 2).await;
+        keepalive(&server).await;
+        assert!(timeout(period, server.recv()).await.is_err());
+        assert!(matches!(
+            timeout(period, server.recv()).await.unwrap(),
+            Event::ClientDisconnected(_)
+        ));
+        keepalive(&server).await;
+        assert!(matches!(server.recv().await, Event::NewClient(_)));
     }
 }

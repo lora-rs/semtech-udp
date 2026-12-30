@@ -1,4 +1,5 @@
-use super::{Event, InternalEvent, SystemTime};
+use super::{Event, InternalEvent};
+use std::time::SystemTime;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 
